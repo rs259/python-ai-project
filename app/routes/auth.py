@@ -189,7 +189,7 @@ def register(
         .filter(User.email == email)
         .first()
     )
-
+    print("REGISTER DEBUG:", "email_found =", existing_user is not None)
     if existing_user:
 
         raise HTTPException(
