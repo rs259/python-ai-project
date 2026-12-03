@@ -323,3 +323,92 @@ def test_delete_success_updates_database_bundle_and_file(
 
     asyncio.run(run_test())
 
+
+
+def test_delete_restores_r2_bundle_when_rebuild_fails(tmp_path, monkeypatch):
+    from pathlib import Path
+    import asyncio
+    import app.routes.rag as rag
+
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+    from app.models.document import Document
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+
+    TestSession = sessionmaker(
+        bind=engine,
+        autocommit=False,
+        autoflush=False,
+    )
+
+    bundle_path = tmp_path / "vector_store.npz"
+    original_bundle = b"original-local-bundle"
+    original_r2_bundle = b"original-r2-bundle"
+    bundle_path.write_bytes(original_bundle)
+
+    with TestSession() as db:
+        db.add(
+            Document(
+                id=456,
+                user_id=1,
+                filename="sample.txt",
+                file_type="txt",
+                file_path="documents/1/sample.txt",
+            )
+        )
+        db.commit()
+
+    monkeypatch.setattr(rag, "SessionLocal", TestSession)
+    monkeypatch.setattr(rag, "VECTOR_BUNDLE_PATH", bundle_path)
+    monkeypatch.setattr(rag, "is_r2_configured", lambda: True)
+    monkeypatch.setattr(rag, "file_exists_in_r2", lambda key: True)
+
+    def fake_download(key, local_path):
+        Path(local_path).write_bytes(original_r2_bundle)
+        return True
+
+    uploaded_backups = []
+
+    def fake_upload(local_path, key):
+        uploaded_backups.append((key, Path(local_path).read_bytes()))
+        return True
+
+    monkeypatch.setattr(rag, "download_file_from_r2", fake_download)
+    monkeypatch.setattr(rag, "upload_file_to_r2", fake_upload)
+    monkeypatch.setattr(rag, "delete_file_from_r2", lambda key: True)
+
+    def fail_rebuild(*args, **kwargs):
+        raise RuntimeError("Simulated rebuild failure")
+
+    monkeypatch.setattr(rag, "rebuild_vector_store", fail_rebuild)
+
+    async def run_test():
+        try:
+            try:
+                await rag.delete_document(document_id=456, user_id=1)
+            except HTTPException as error:
+                assert error.status_code == 500
+            else:
+                raise AssertionError("Expected deletion to fail")
+
+            with TestSession() as db:
+                assert db.query(Document).filter(Document.id == 456).first() is not None
+
+            assert bundle_path.read_bytes() == original_bundle
+            assert uploaded_backups == [
+                ("vector-store/vector_store.npz", original_r2_bundle)
+            ]
+        finally:
+            engine.dispose()
+
+    asyncio.run(run_test())

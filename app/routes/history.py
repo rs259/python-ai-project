@@ -1,6 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException
-import sqlite3
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.database import get_db
+from app.models.chat import ChatHistory
 from app.routes.auth import verify_token
 
 router = APIRouter(
@@ -8,87 +11,57 @@ router = APIRouter(
     tags=["Chat History"]
 )
 
-DATABASE = "app.db"
-
-
-# ============================================================
-# GET CURRENT USER CHAT HISTORY
-# ============================================================
 
 @router.get("/")
 def get_chat_history(
-    user_id: int = Depends(verify_token)
+    user_id: int = Depends(verify_token),
+    db: Session = Depends(get_db)
 ):
     try:
-        conn = sqlite3.connect(DATABASE)
-        conn.row_factory = sqlite3.Row
-
-        cursor = conn.cursor()
-
-        cursor.execute(
-            """
-            SELECT
-                id,
-                query AS question,
-                answer,
-                created_at
-            FROM chat_history
-            WHERE user_id = ?
-            ORDER BY id DESC
-            """,
-            (user_id,)
+        rows = (
+            db.query(ChatHistory)
+            .filter(ChatHistory.user_id == user_id)
+            .order_by(ChatHistory.id.desc())
+            .all()
         )
 
-        rows = cursor.fetchall()
-
-        conn.close()
-
-        history = [dict(row) for row in rows]
+        history = [
+            {
+                "id": row.id,
+                "question": row.query,
+                "answer": row.answer,
+                "created_at": row.created_at
+            }
+            for row in rows
+        ]
 
         return {
             "count": len(history),
             "history": history
         }
 
-    except Exception as e:
+    except SQLAlchemyError:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch chat history: {str(e)}"
+            detail="Failed to fetch chat history"
         )
 
-
-# ============================================================
-# GET CHAT HISTORY BY ID
-# ============================================================
 
 @router.get("/{history_id}")
 def get_chat_by_id(
     history_id: int,
-    user_id: int = Depends(verify_token)
+    user_id: int = Depends(verify_token),
+    db: Session = Depends(get_db)
 ):
     try:
-        conn = sqlite3.connect(DATABASE)
-        conn.row_factory = sqlite3.Row
-
-        cursor = conn.cursor()
-
-        cursor.execute(
-            """
-            SELECT
-                id,
-                query AS question,
-                answer,
-                created_at
-            FROM chat_history
-            WHERE id = ?
-            AND user_id = ?
-            """,
-            (history_id, user_id)
+        row = (
+            db.query(ChatHistory)
+            .filter(
+                ChatHistory.id == history_id,
+                ChatHistory.user_id == user_id
+            )
+            .first()
         )
-
-        row = cursor.fetchone()
-
-        conn.close()
 
         if not row:
             raise HTTPException(
@@ -96,43 +69,59 @@ def get_chat_by_id(
                 detail="Chat history not found"
             )
 
-        return dict(row)
+        return {
+            "id": row.id,
+            "question": row.query,
+            "answer": row.answer,
+            "created_at": row.created_at
+        }
 
     except HTTPException:
         raise
 
-    except Exception as e:
+    except SQLAlchemyError:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch chat history: {str(e)}"
+            detail="Failed to fetch chat history"
         )
+
+
 @router.delete("/{history_id}")
 def delete_chat_history(
     history_id: int,
-    user_id: int = Depends(verify_token)
+    user_id: int = Depends(verify_token),
+    db: Session = Depends(get_db)
 ):
-    conn = sqlite3.connect(DATABASE)
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-        DELETE FROM chat_history
-        WHERE id = ? AND user_id = ?
-        """,
-        (history_id, user_id)
-    )
-
-    if cursor.rowcount == 0:
-        conn.close()
-        raise HTTPException(
-            status_code=404,
-            detail="Chat history not found"
+    try:
+        row = (
+            db.query(ChatHistory)
+            .filter(
+                ChatHistory.id == history_id,
+                ChatHistory.user_id == user_id
+            )
+            .first()
         )
 
-    conn.commit()
-    conn.close()
+        if not row:
+            raise HTTPException(
+                status_code=404,
+                detail="Chat history not found"
+            )
 
-    return {
-        "message": "Chat history deleted successfully",
-        "id": history_id
-    }
+        db.delete(row)
+        db.commit()
+
+        return {
+            "message": "Chat history deleted successfully",
+            "id": history_id
+        }
+
+    except HTTPException:
+        raise
+
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to delete chat history"
+        )

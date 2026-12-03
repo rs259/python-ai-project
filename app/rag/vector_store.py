@@ -2,7 +2,12 @@ import os
 import faiss
 import numpy as np
 from app.rag.lightweight_embeddings import encode_texts
-
+from app.storage import (
+    is_r2_configured,
+    upload_file_to_r2,
+    download_file_from_r2,
+    file_exists_in_r2,
+)
 INDEX_PATH = "app/rag/faiss.index"
 TEXT_PATH = "app/rag/text_chunks.npy"
 METADATA_PATH = "app/rag/metadata.npy"
@@ -77,9 +82,16 @@ def save_vector_bundle(index, chunks, metadata, bundle_path=None):
         os.replace(temp_path, bundle_path)
         temp_path = None
 
+        if is_r2_configured():
+            upload_file_to_r2(
+                bundle_path,
+                "vector-store/vector_store.npz"
+            )
+
     finally:
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
+
 def create_chunks(text: str, chunk_size: int = 80):
     """Clean text and create useful chunks for documents and currency tables."""
     import re
@@ -306,7 +318,15 @@ def search_vector_store(
         raise ValueError("user_id is required for document search.")
 
     bundle_path = bundle_path or BUNDLE_PATH
-
+    if (
+        is_r2_configured()
+        and os.path.abspath(bundle_path) == os.path.abspath(BUNDLE_PATH)
+        and file_exists_in_r2("vector-store/vector_store.npz")
+    ):
+        download_file_from_r2(
+            "vector-store/vector_store.npz",
+            bundle_path,
+        )
     if os.path.exists(bundle_path):
         with np.load(bundle_path, allow_pickle=True) as data:
             index = faiss.deserialize_index(data["index_bytes"])
@@ -418,8 +438,21 @@ def rebuild_vector_store(documents, bundle_path=None):
     indexed_documents = 0
 
     for document in documents:
-        path = Path(document.file_path).resolve()
+        raw_path = str(document.file_path)
 
+        if is_r2_configured() and raw_path.startswith("documents/"):
+            cache_dir = Path("app/uploads/.r2_cache")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+
+            path = cache_dir / f"{document.id}_{Path(raw_path).name}"
+
+            if not download_file_from_r2(raw_path, str(path)):
+                raise RuntimeError(
+                    f"Failed to download document {document.id} from R2: {raw_path}"
+                )
+
+        else:
+            path = Path(raw_path).resolve()
         if path in indexed_paths:
             continue
         indexed_paths.add(path)

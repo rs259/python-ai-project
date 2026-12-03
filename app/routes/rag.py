@@ -1,8 +1,7 @@
 import re
-
+from app.models.chat import ChatHistory
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
 from pathlib import Path
-import sqlite3
 import uuid
 import os
 from groq import Groq
@@ -19,10 +18,9 @@ from app.rag.vector_store import (
     search_vector_store,
     rebuild_vector_store,
 )
-router = APIRouter(
-    prefix="/rag",
-    tags=["RAG"]
-)
+from app.storage import is_r2_configured, upload_file_to_r2, download_file_from_r2, file_exists_in_r2, delete_file_from_r2
+
+router = APIRouter(prefix="/rag", tags=["RAG"])
 
 # ============================================================
 # CONFIGURATION
@@ -31,67 +29,43 @@ VECTOR_BUNDLE_PATH = Path("app/rag/vector_store.npz")
 UPLOAD_DIR = Path("app/rag/uploads")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-DATABASE = "app.db"
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 # ============================================================
 # CHAT HISTORY TABLE
 # ============================================================
 
-def create_chat_history_table():
-    conn = sqlite3.connect(DATABASE)
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-CREATE TABLE IF NOT EXISTS chat_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    query TEXT NOT NULL,
-    answer TEXT NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    user_id INTEGER
-)        """
-    )
-
-    columns = {
-        row[1] for row in cursor.execute(
-            "PRAGMA table_info(chat_history)"
-        ).fetchall()
-    }
-
-    if "user_id" not in columns:
-        cursor.execute(
-            "ALTER TABLE chat_history ADD COLUMN user_id INTEGER"
-        )
-
-    conn.commit()
-    conn.close()
-
-
-create_chat_history_table()
-
 
 # ============================================================
 # SAVE CHAT HISTORY
 # ============================================================
 
+# ============================================================
+# SAVE CHAT HISTORY
+# ============================================================
+
+
 def save_chat_history(user_id: int, query: str, answer: str):
-    conn = sqlite3.connect(DATABASE)
-    cursor = conn.cursor()
+    db = SessionLocal()
 
-    cursor.execute(
-        """
-INSERT INTO chat_history (user_id, query, answer, created_at)
-VALUES (?, ?, ?, CURRENT_TIMESTAMP)        """,
-        (user_id, query, answer)
-    )
+    try:
+        history = ChatHistory(user_id=user_id, query=query, answer=answer)
 
-    conn.commit()
-    conn.close()
+        db.add(history)
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
 
 # ============================================================
 # UPLOAD PDF
 # ============================================================
+
 
 @router.post("/upload")
 async def upload_file(
@@ -102,8 +76,15 @@ async def upload_file(
         raise HTTPException(status_code=400, detail="File name is required")
 
     allowed_extensions = {
-        ".pdf", ".docx", ".txt", ".csv", ".xls", ".xlsx",
-        ".jpg", ".jpeg", ".png",
+        ".pdf",
+        ".docx",
+        ".txt",
+        ".csv",
+        ".xls",
+        ".xlsx",
+        ".jpg",
+        ".jpeg",
+        ".png",
     }
     extension = Path(file.filename).suffix.lower()
 
@@ -115,6 +96,7 @@ async def upload_file(
 
     safe_filename = Path(file.filename).name
     file_path = UPLOAD_DIR / f"{uuid.uuid4().hex}_{safe_filename}"
+    r2_object_key = None
     db = None
     bundle_path = Path("app/rag/vector_store.npz")
     bundle_backup = None
@@ -132,7 +114,11 @@ async def upload_file(
             raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
         file_path.write_bytes(content)
+        r2_object_key = None
 
+        if is_r2_configured():
+            r2_object_key = f"documents/{user_id}/{file_path.name}"
+            upload_file_to_r2(str(file_path), r2_object_key)
         text = extract_text_from_file(str(file_path))
         if not text or not text.strip():
             raise HTTPException(
@@ -158,7 +144,7 @@ async def upload_file(
             user_id=user_id,
             filename=file.filename,
             file_type=extension,
-            file_path=str(file_path),
+            file_path=r2_object_key or str(file_path),
         )
         db.add(document)
         db.flush()
@@ -183,19 +169,31 @@ async def upload_file(
         if db is not None and not committed:
             db.rollback()
 
-        if not committed and rebuild_succeeded and bundle_backup and bundle_backup.exists():
+        if (
+            not committed
+            and rebuild_succeeded
+            and bundle_backup
+            and bundle_backup.exists()
+        ):
             os.replace(bundle_backup, bundle_path)
             bundle_backup = None
 
+        if r2_object_key:
+
+            delete_file_from_r2(r2_object_key)
         if file_path.exists():
             file_path.unlink(missing_ok=True)
         raise
-
     except Exception as error:
         if db is not None and not committed:
             db.rollback()
 
-        if not committed and rebuild_succeeded and bundle_backup and bundle_backup.exists():
+        if (
+            not committed
+            and rebuild_succeeded
+            and bundle_backup
+            and bundle_backup.exists()
+        ):
             try:
                 os.replace(bundle_backup, bundle_path)
                 bundle_backup = None
@@ -204,7 +202,11 @@ async def upload_file(
                     status_code=500,
                     detail=f"Upload failed and FAISS restore failed: {restore_error}",
                 )
-
+        if r2_object_key:
+            try:
+                delete_file_from_r2(r2_object_key)
+            except Exception:
+                pass
         if file_path.exists():
             file_path.unlink(missing_ok=True)
 
@@ -224,46 +226,32 @@ async def upload_file(
 async def search(query: str, user_id: int = Depends(verify_token)):
 
     if not query.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Query cannot be empty"
-        )
+        raise HTTPException(status_code=400, detail="Query cannot be empty")
 
     try:
 
         results = search_vector_store(query, top_k=10, user_id=user_id)
 
-        return {
-            "query": query,
-            "results": results
-        }
+        return {"query": query, "results": results}
 
     except Exception as e:
 
-        raise HTTPException(
-            status_code=500,
-            detail=f"Vector search failed: {str(e)}"
-        )
+        raise HTTPException(status_code=500, detail=f"Vector search failed: {str(e)}")
 
 
 # ============================================================
 # RAG ASK
 # ============================================================
 
+
 @router.get("/ask")
-async def ask(
-    query: str,
-    user_id: int = Depends(verify_token)
-):
+async def ask(query: str, user_id: int = Depends(verify_token)):
     # --------------------------------------------------------
     # Validate query
     # --------------------------------------------------------
 
     if not query.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Query cannot be empty"
-        )
+        raise HTTPException(status_code=400, detail="Query cannot be empty")
 
     # --------------------------------------------------------
     # Step 1: Search relevant documents
@@ -275,36 +263,23 @@ async def ask(
 
     except Exception as e:
 
-        raise HTTPException(
-            status_code=500,
-            detail=f"Vector search failed: {str(e)}"
-        )
+        raise HTTPException(status_code=500, detail=f"Vector search failed: {str(e)}")
 
     # --------------------------------------------------------
     # Step 2: Check results
     # --------------------------------------------------------
 
-
     if not results:
         answer = "I could not find the answer in the uploaded document."
 
         try:
-            save_chat_history(
-                user_id=user_id,
-                query=query,
-                answer=answer
-            )
+            save_chat_history(user_id=user_id, query=query, answer=answer)
         except Exception as e:
             raise HTTPException(
-                status_code=500,
-                detail=f"Chat history save failed: {str(e)}"
+                status_code=500, detail=f"Chat history save failed: {str(e)}"
             )
 
-        return {
-            "query": query,
-            "answer": answer,
-            "sources": []
-        }
+        return {"query": query, "answer": answer, "sources": []}
     # --------------------------------------------------------
     # Step 3: Build context
     # --------------------------------------------------------
@@ -349,8 +324,7 @@ async def ask(
         )
 
         country_pattern = re.compile(
-            rf"\b({re.escape(country)})\s+"
-            rf"(.{{1,100}}?\b[A-Z]{{3}}\b)"
+            rf"\b({re.escape(country)})\s+" rf"(.{{1,100}}?\b[A-Z]{{3}}\b)"
         )
         record_match = country_pattern.search(source_text)
         if record_match:
@@ -360,16 +334,14 @@ async def ask(
             if code_match:
 
                 # Stop the currency name before its 3-letter code.
-                currency_name = record[:code_match.start()]
+                currency_name = record[: code_match.start()]
                 currency_name = re.sub(r"[\s/|]+$", "", currency_name)
                 currency_name = re.sub(
-                  r"\s*[$€£¥₹₩₽₺₫₱฿₦₴₵₲₪₡₭₮₼₾₿]+\s*$",
-                   "",
-                  currency_name,
+                    r"\s*[$€£¥₹₩₽₺₫₱฿₦₴₵₲₪₡₭₮₼₾₿]+\s*$",
+                    "",
+                    currency_name,
                 ).strip()
-                answer = (
-                    f"{currency_name}, currency code {code_match.group(1)}."
-                )
+                answer = f"{currency_name}, currency code {code_match.group(1)}."
                 try:
                     save_chat_history(
                         user_id=user_id,
@@ -396,18 +368,13 @@ async def ask(
 
         return {
             "query": query,
-            "answer": (
-                "Relevant documents were found, "
-                "but no text was available."
-            ),
-            "sources": results
+            "answer": ("Relevant documents were found, " "but no text was available."),
+            "sources": results,
         }
 
     # --------------------------------------------------------
     # Step 5: Create LLM prompt
     # --------------------------------------------------------
-
-
 
     prompt = f"""
 You are a document-grounded question-answering assistant.
@@ -439,19 +406,13 @@ Answer:
         api_key = os.getenv("GROQ_API_KEY")
         if not api_key:
             raise HTTPException(
-                status_code=503,
-                detail="GROQ_API_KEY is not configured."
+                status_code=503, detail="GROQ_API_KEY is not configured."
             )
 
         client = Groq(api_key=api_key)
         response = client.chat.completions.create(
             model=GROQ_MODEL,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
+            messages=[{"role": "user", "content": prompt}],
             temperature=0.1,
         )
 
@@ -463,10 +424,7 @@ Answer:
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Groq request failed: {str(e)}"
-        )
+        raise HTTPException(status_code=502, detail=f"Groq request failed: {str(e)}")
 
     # --------------------------------------------------------
     # Step 7: Save chat history
@@ -474,28 +432,20 @@ Answer:
 
     try:
 
-        save_chat_history(
-            user_id=user_id,
-            query=query,
-            answer=answer
-        )
+        save_chat_history(user_id=user_id, query=query, answer=answer)
 
     except Exception as e:
 
         raise HTTPException(
-            status_code=500,
-            detail=f"Chat history save failed: {str(e)}"
+            status_code=500, detail=f"Chat history save failed: {str(e)}"
         )
 
     # --------------------------------------------------------
     # Step 8: Return response
     # --------------------------------------------------------
 
-    return {
-        "query": query,
-        "answer": answer,
-        "sources": results
-    }
+    return {"query": query, "answer": answer, "sources": results}
+
 
 # ============================================================
 # CHAT HISTORY
@@ -507,40 +457,41 @@ from app.routes.auth import get_current_user
 @router.get("/history")
 async def chat_history(current_user: dict = Depends(get_current_user)):
     user_id = current_user["id"]
+    db = SessionLocal()
 
     try:
-        conn = sqlite3.connect(DATABASE)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        cursor.execute(
-            """
-            SELECT id, query, answer, created_at
-            FROM chat_history
-            WHERE user_id = ?
-            ORDER BY id DESC
-            """,
-            (user_id,)
+        rows = (
+            db.query(ChatHistory)
+            .filter(ChatHistory.user_id == user_id)
+            .order_by(ChatHistory.id.desc())
+            .all()
         )
-
-        rows = cursor.fetchall()
-        conn.close()
 
         return {
             "user_id": user_id,
             "count": len(rows),
-            "history": [dict(row) for row in rows]
+            "history": [
+                {
+                    "id": row.id,
+                    "query": row.query,
+                    "answer": row.answer,
+                    "created_at": row.created_at,
+                }
+                for row in rows
+            ],
         }
 
     except Exception as e:
         raise HTTPException(
-            status_code=500,
-            detail=f"Chat history fetch failed: {str(e)}"
+            status_code=500, detail=f"Chat history fetch failed: {str(e)}"
         )
+
+    finally:
+        db.close()
+
+
 @router.get("/documents")
-async def get_documents(
-    user_id: int = Depends(verify_token)
-):
+async def get_documents(user_id: int = Depends(verify_token)):
     db = SessionLocal()
 
     try:
@@ -565,7 +516,6 @@ async def get_documents(
         db.close()
 
 
-
 @router.delete("/documents/{document_id}")
 async def delete_document(
     document_id: int,
@@ -583,6 +533,8 @@ async def delete_document(
     old_file_path = None
     deletion_committed = False
     rebuild_succeeded = False
+    r2_bundle_backup = None
+    r2_bundle_existed = False
 
     try:
         document = (
@@ -600,16 +552,21 @@ async def delete_document(
                 detail="Document not found",
             )
 
-        file_path = Path(document.file_path).resolve()
-        upload_dir = UPLOAD_DIR.resolve()
-
-        if not file_path.is_relative_to(upload_dir):
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid document file path",
-            )
-
         old_file_path = document.file_path
+
+        is_r2_file = is_r2_configured() and old_file_path.startswith("documents/")
+
+        file_path = None
+
+        if not is_r2_file:
+            file_path = Path(old_file_path).resolve()
+            upload_dir = UPLOAD_DIR.resolve()
+
+            if not file_path.is_relative_to(upload_dir):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid document file path",
+                )
 
         if not bundle_path.exists():
             raise HTTPException(
@@ -625,6 +582,25 @@ async def delete_document(
         os.close(fd)
         bundle_backup = Path(backup_name)
         shutil.copy2(bundle_path, bundle_backup)
+
+        if is_r2_configured():
+            r2_bundle_key = "vector-store/vector_store.npz"
+            r2_bundle_existed = file_exists_in_r2(r2_bundle_key)
+
+            if r2_bundle_existed:
+                fd, r2_backup_name = tempfile.mkstemp(
+                    prefix="r2_bundle_backup_",
+                    suffix=".npz",
+                    dir=str(bundle_path.parent),
+                )
+                os.close(fd)
+                r2_bundle_backup = Path(r2_backup_name)
+
+                if not download_file_from_r2(
+                    r2_bundle_key,
+                    str(r2_bundle_backup),
+                ):
+                    raise RuntimeError("Could not download existing R2 bundle backup.")
 
         # Stage database deletion without committing.
         db.delete(document)
@@ -643,29 +619,35 @@ async def delete_document(
 
         # Remove the uploaded file only after both operations succeed.
         other_records = (
-            db.query(Document)
-            .filter(Document.file_path == old_file_path)
-            .count()
+            db.query(Document).filter(Document.file_path == old_file_path).count()
         )
-
-        if other_records == 0 and file_path.is_file():
-            try:
-                file_path.unlink()
-            except OSError:
-                # The database and index are updated; orphan cleanup
-                # can be retried separately.
-                pass
-
+        if other_records == 0:
+            if is_r2_file:
+                try:
+                    delete_file_from_r2(old_file_path)
+                except Exception:
+                    # R2 cleanup can be retried separately.
+                    pass
+            elif file_path is not None and file_path.is_file():
+                try:
+                    file_path.unlink()
+                except OSError:
+                    # Local cleanup can be retried separately.
+                    pass
         return {
             "message": "Document deleted successfully",
             "document_id": document_id,
         }
-
     except HTTPException:
         if not deletion_committed:
             db.rollback()
 
-        if not deletion_committed and rebuild_succeeded and bundle_backup and bundle_backup.exists():
+        if (
+            not deletion_committed
+            and rebuild_succeeded
+            and bundle_backup
+            and bundle_backup.exists()
+        ):
             try:
                 os.replace(bundle_backup, bundle_path)
                 bundle_backup = None
@@ -679,13 +661,31 @@ async def delete_document(
                     ),
                 )
 
+        if not deletion_committed and rebuild_succeeded and is_r2_configured():
+            try:
+                r2_bundle_key = "vector-store/vector_store.npz"
+                if r2_bundle_existed and r2_bundle_backup and r2_bundle_backup.exists():
+                    upload_file_to_r2(str(r2_bundle_backup), r2_bundle_key)
+                else:
+                    delete_file_from_r2(r2_bundle_key)
+            except Exception as restore_error:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"R2 bundle restoration failed: {restore_error}",
+                )
+
         raise
     except Exception as error:
         if not deletion_committed:
             db.rollback()
 
         # Restore only if the DB commit did not succeed.
-        if not deletion_committed and rebuild_succeeded and bundle_backup and bundle_backup.exists():
+        if (
+            not deletion_committed
+            and rebuild_succeeded
+            and bundle_backup
+            and bundle_backup.exists()
+        ):
             try:
                 os.replace(bundle_backup, bundle_path)
                 bundle_backup = None
@@ -699,19 +699,30 @@ async def delete_document(
                     ),
                 )
 
+        if not deletion_committed and rebuild_succeeded and is_r2_configured():
+            try:
+                r2_bundle_key = "vector-store/vector_store.npz"
+                if r2_bundle_existed and r2_bundle_backup and r2_bundle_backup.exists():
+                    upload_file_to_r2(str(r2_bundle_backup), r2_bundle_key)
+                else:
+                    delete_file_from_r2(r2_bundle_key)
+            except Exception as restore_error:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"R2 bundle restoration failed: {restore_error}",
+                )
+
         raise HTTPException(
             status_code=500,
             detail=f"Document deletion failed: {error}",
         )
 
-
     finally:
         db.close()
 
         # Delete backup only after successful database commit.
-        if (
-            deletion_committed
-            and bundle_backup
-            and bundle_backup.exists()
-        ):
+        if deletion_committed and bundle_backup and bundle_backup.exists():
             bundle_backup.unlink(missing_ok=True)
+
+        if deletion_committed and r2_bundle_backup and r2_bundle_backup.exists():
+            r2_bundle_backup.unlink(missing_ok=True)

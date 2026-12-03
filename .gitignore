@@ -58,3 +58,17 @@ register_existing_files.py.backup
 static/*.backup
 static/*.before-*
 app/rag/vector_store.npz.corrupt-backup
+
+# Local private backup snapshots
+local-backup-snapshot/
+
+# Local SQLite source backups
+app/database.py.sqlite-backup
+app/routes/history.py.sqlite-backup
+app/routes/rag.py.sqlite-backup
+
+migrate_to_neon.py
+
+# Local isolation test files
+isolation-test.pdf
+isolation-test.txt
