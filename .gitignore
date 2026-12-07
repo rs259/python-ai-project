@@ -72,3 +72,5 @@ migrate_to_neon.py
 # Local isolation test files
 isolation-test.pdf
 isolation-test.txt
+uploads/
+Dockerfile.backup

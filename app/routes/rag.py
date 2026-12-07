@@ -1,3 +1,4 @@
+from starlette.concurrency import run_in_threadpool
 import re
 from app.models.chat import ChatHistory
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
@@ -119,7 +120,7 @@ async def upload_file(
         if is_r2_configured():
             r2_object_key = f"documents/{user_id}/{file_path.name}"
             upload_file_to_r2(str(file_path), r2_object_key)
-        text = extract_text_from_file(str(file_path))
+        text = await run_in_threadpool(extract_text_from_file, str(file_path))
         if not text or not text.strip():
             raise HTTPException(
                 status_code=400,
@@ -152,7 +153,7 @@ async def upload_file(
         # Mark rebuild as in-progress before publishing can occur.
         # If rebuilding fails after publishing, restore the previous bundle.
         rebuild_succeeded = True
-        rebuild_vector_store(db.query(Document).all())
+        await run_in_threadpool(rebuild_vector_store, db.query(Document).all())
 
         db.commit()
         committed = True
@@ -609,7 +610,7 @@ async def delete_document(
         # Rebuild and atomically publish the new FAISS bundle.
         rebuild_succeeded = True
 
-        rebuild_vector_store(
+        await run_in_threadpool(rebuild_vector_store, 
             db.query(Document).all(),
             bundle_path=str(bundle_path),
         )
