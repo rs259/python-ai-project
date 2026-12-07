@@ -25,13 +25,26 @@ def extract_pdf(file_path: str) -> str:
     if not any(pages):
         from pdf2image import convert_from_path
         import pytesseract
+        page_count = len(reader.pages)
+        for page_number in range(1, page_count + 1):
+            images = convert_from_path(
+                file_path,
+                first_page=page_number,
+                last_page=page_number,
+                dpi=150,
+                fmt="jpeg",
+                thread_count=1,
+            )
+            if not images:
+                continue
 
-        images = convert_from_path(file_path)
-        for image in images:
-            text = pytesseract.image_to_string(image)
-            if text.strip():
-                pages.append(text.strip())
-
+            image = images[0]
+            try:
+                text = pytesseract.image_to_string(image)
+                if text.strip():
+                    pages.append(text.strip())
+            finally:
+                image.close()
     return "\n\n".join(pages)
 
 
