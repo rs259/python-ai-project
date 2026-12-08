@@ -119,7 +119,7 @@ async def upload_file(
 
         if is_r2_configured():
             r2_object_key = f"documents/{user_id}/{file_path.name}"
-            upload_file_to_r2(str(file_path), r2_object_key)
+            await run_in_threadpool(upload_file_to_r2, str(file_path), r2_object_key)
         text = await run_in_threadpool(extract_text_from_file, str(file_path))
         if not text or not text.strip():
             raise HTTPException(
