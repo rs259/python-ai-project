@@ -337,8 +337,16 @@ async function uploadPDF() {
                 body: formData
             });
 
-            const data = await response.json();
+            const responseText = await response.text();
 
+            let data = {};
+             try {
+                data = responseText ? JSON.parse(responseText) : {};
+                } catch {
+                data = {
+                detail: `Server returned HTTP ${response.status} with a non-JSON response.`
+                  };
+                 }
             if (!response.ok) {
                 throw new Error(data.detail || "Upload failed");
             }
